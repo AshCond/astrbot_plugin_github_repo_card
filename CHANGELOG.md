@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.1.1
+
+仓库地址迁移到 AshCond：metadata.yaml 与 README 里的仓库、Issues 链接改为新账号；不改功能、配置与数据结构。
+
+本插件无测试集；`python -m py_compile main.py card_render.py repo_parse.py` 通过。
+
 ## 0.1.0
 
 首个版本。

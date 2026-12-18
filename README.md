@@ -1,4 +1,4 @@
-# GitHub解图 (astrbot_plugin_github_kantu)
+# GitHub仓库卡片 (astrbot_plugin_github_repo_card)
 
 在聊天里贴一个 GitHub 仓库链接，机器人**现场画一张**数据卡片给你。也可以发命令手动查。
 
@@ -65,7 +65,7 @@ https://github.com/koishijs/koishi
 
 ## 安装
 
-把整个 `astrbot_plugin_github_kantu` 目录放进 AstrBot 的 `data/plugins/` 下，重载插件即可。
+把整个 `astrbot_plugin_github_repo_card` 目录放进 AstrBot 的 `data/plugins/` 下，重载插件即可。
 
 依赖：`aiohttp`、`Pillow` —— 两者都是 AstrBot 自带依赖，无需额外安装，也不需要浏览器或渲染服务。
 
