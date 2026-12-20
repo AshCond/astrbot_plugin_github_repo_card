@@ -1,6 +1,6 @@
 """把仓库数据画成一张卡片。只用 Pillow，不依赖 AstrBot，可以单独跑测试。
 
-对外只有一个入口：render_card(data, avatar_bytes=None, font_path=None) -> bytes(PNG)
+对外入口：render_card(data, avatar_bytes=None, font_path=None, template="dark") -> bytes(PNG)
 """
 
 from __future__ import annotations
@@ -16,14 +16,97 @@ W, H = 960, 440
 PAD = 40
 AVATAR = 96
 
-BG_TOP = (13, 17, 23)
-BG_BOTTOM = (28, 33, 40)
-BORDER = (48, 54, 61)
-FG = (230, 237, 243)
-DIM = (139, 148, 158)
-FAINT = (110, 118, 129)
-ACCENT = (88, 166, 255)
-DIVIDER = (33, 38, 45)
+# 内置卡片模板：同一套布局，不同配色。默认 dark 保持旧版观感不变。
+TEMPLATES: dict[str, dict[str, Any]] = {
+    "dark": {
+        "name": "深色经典",
+        "bg_top": (13, 17, 23),
+        "bg_bottom": (28, 33, 40),
+        "border": (48, 54, 61),
+        "fg": (230, 237, 243),
+        "dim": (139, 148, 158),
+        "faint": (110, 118, 129),
+        "accent": (88, 166, 255),
+        "divider": (33, 38, 45),
+        "avatar_bg": (33, 38, 45),
+        "archived_bg": (60, 30, 30),
+        "archived_border": (120, 60, 60),
+        "archived_fg": (255, 160, 160),
+    },
+    "light": {
+        "name": "浅色清爽",
+        "bg_top": (255, 255, 255),
+        "bg_bottom": (246, 248, 250),
+        "border": (208, 215, 222),
+        "fg": (31, 35, 40),
+        "dim": (87, 96, 106),
+        "faint": (110, 119, 129),
+        "accent": (9, 105, 218),
+        "divider": (208, 215, 222),
+        "avatar_bg": (234, 238, 242),
+        "archived_bg": (255, 235, 233),
+        "archived_border": (207, 34, 46),
+        "archived_fg": (207, 34, 46),
+        "dot_outline": (208, 215, 222),
+    },
+    "ocean": {
+        "name": "海洋蓝",
+        "bg_top": (8, 25, 46),
+        "bg_bottom": (12, 61, 86),
+        "border": (35, 94, 122),
+        "fg": (230, 246, 255),
+        "dim": (155, 198, 218),
+        "faint": (112, 160, 184),
+        "accent": (56, 189, 248),
+        "divider": (28, 76, 102),
+        "avatar_bg": (20, 66, 94),
+        "archived_bg": (80, 32, 32),
+        "archived_border": (170, 74, 74),
+        "archived_fg": (255, 180, 180),
+    },
+    "sakura": {
+        "name": "樱花粉",
+        "bg_top": (255, 245, 248),
+        "bg_bottom": (252, 231, 238),
+        "border": (240, 190, 205),
+        "fg": (74, 42, 54),
+        "dim": (140, 95, 112),
+        "faint": (176, 128, 146),
+        "accent": (219, 70, 120),
+        "divider": (238, 200, 212),
+        "avatar_bg": (250, 220, 230),
+        "archived_bg": (255, 228, 228),
+        "archived_border": (214, 92, 92),
+        "archived_fg": (190, 60, 60),
+        "dot_outline": (240, 190, 205),
+    },
+    "terminal": {
+        "name": "终端绿",
+        "bg_top": (3, 10, 5),
+        "bg_bottom": (10, 24, 14),
+        "border": (35, 92, 55),
+        "fg": (196, 255, 208),
+        "dim": (120, 190, 135),
+        "faint": (80, 140, 95),
+        "accent": (57, 255, 136),
+        "divider": (26, 62, 38),
+        "avatar_bg": (16, 48, 28),
+        "archived_bg": (70, 30, 30),
+        "archived_border": (150, 70, 70),
+        "archived_fg": (255, 150, 150),
+    },
+}
+DEFAULT_TEMPLATE = "dark"
+
+# 模板别名：配置里写英文 key 或中文名都能认出来
+TEMPLATE_ALIASES: dict[str, str] = {
+    "dark": "dark", "深色": "dark", "深色经典": "dark", "经典": "dark", "默认": "dark",
+    "light": "light", "浅色": "light", "浅色清爽": "light", "清爽": "light", "白色": "light",
+    "ocean": "ocean", "海洋": "ocean", "海洋蓝": "ocean", "蓝色": "ocean", "蓝": "ocean",
+    "sakura": "sakura", "樱花": "sakura", "樱花粉": "sakura", "粉色": "sakura", "粉": "sakura",
+    "terminal": "terminal", "终端": "terminal", "终端绿": "terminal", "极客": "terminal",
+    "黑客": "terminal", "绿": "terminal",
+}
 
 # 字体候选：先 Windows，再常见 Linux 中文字体，最后兜底
 _REGULAR = [
@@ -62,9 +145,56 @@ LANG_COLORS = {
     "vim script": "#199f4b", "svelte": "#ff3e00", "astro": "#ff5a03",
 }
 
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-'\.\+#/&:]+|\s+|[^\sA-Za-z0-9]")
+_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-'\\.\+#/&:]+|\s+|[^\sA-Za-z0-9]")
 
 _font_cache: dict[tuple[str, int], Any] = {}
+
+
+def normalize_template(name: Any, default: str = DEFAULT_TEMPLATE) -> str:
+    """把模板名（英文 key / 中文别名 / 空值）统一成内置 key，认不出就回退默认。"""
+    key = str(name or "").strip().lower()
+    if key in TEMPLATE_ALIASES:
+        return TEMPLATE_ALIASES[key]
+    fallback = str(default or "").strip().lower()
+    fallback = TEMPLATE_ALIASES.get(fallback, DEFAULT_TEMPLATE)
+    return fallback if fallback in TEMPLATES else DEFAULT_TEMPLATE
+
+
+def extract_template_arg(text: str) -> tuple[str, str | None]:
+    """从 /kantu 参数里拆出可选的模板指定。
+
+    支持：owner/repo 浅色、浅色 owner/repo、owner/repo --style light、
+    owner/repo --template=light。返回 (去掉模板后的参数, 模板 key 或 None)。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return "", None
+    tokens = raw.split()
+    template: str | None = None
+    rest: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        low = tok.lower()
+        if low in ("--style", "--template", "-s") and i + 1 < len(tokens):
+            cand = tokens[i + 1].strip().lower()
+            if cand in TEMPLATE_ALIASES:
+                template = TEMPLATE_ALIASES[cand]
+                i += 2
+                continue
+        if low.startswith("--style=") or low.startswith("--template="):
+            cand = low.split("=", 1)[1]
+            if cand in TEMPLATE_ALIASES:
+                template = TEMPLATE_ALIASES[cand]
+                i += 1
+                continue
+        if template is None and low in TEMPLATE_ALIASES:
+            template = TEMPLATE_ALIASES[low]
+            i += 1
+            continue
+        rest.append(tok)
+        i += 1
+    return " ".join(rest), template
 
 
 def _load_font(size: int, bold: bool = False, custom: str | None = None):
@@ -167,21 +297,27 @@ def _hex(color: str) -> tuple[int, int, int]:
         return (139, 148, 158)
 
 
-def _gradient(size: tuple[int, int]) -> Image.Image:
+def _gradient(size: tuple[int, int], top: tuple[int, int, int], bottom: tuple[int, int, int]) -> Image.Image:
     w, h = size
     img = Image.new("RGB", (1, h))
     px = img.load()
     for y in range(h):
         t = y / max(1, h - 1)
         px[0, y] = (
-            round(BG_TOP[0] + (BG_BOTTOM[0] - BG_TOP[0]) * t),
-            round(BG_TOP[1] + (BG_BOTTOM[1] - BG_TOP[1]) * t),
-            round(BG_TOP[2] + (BG_BOTTOM[2] - BG_TOP[2]) * t),
+            round(top[0] + (bottom[0] - top[0]) * t),
+            round(top[1] + (bottom[1] - top[1]) * t),
+            round(top[2] + (bottom[2] - top[2]) * t),
         )
     return img.resize((w, h), Image.BILINEAR)
 
 
-def _circle_avatar(data: bytes | None, size: int, fallback_letter: str):
+def _circle_avatar(
+    data: bytes | None,
+    size: int,
+    fallback_letter: str,
+    avatar_bg: tuple[int, int, int],
+    accent: tuple[int, int, int],
+):
     """裁成圆形头像；拿不到图就用首字母占位。"""
     canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     if data:
@@ -193,7 +329,7 @@ def _circle_avatar(data: bytes | None, size: int, fallback_letter: str):
             data = None
     if not data:
         draw = ImageDraw.Draw(canvas)
-        draw.ellipse((0, 0, size - 1, size - 1), fill=(33, 38, 45))
+        draw.ellipse((0, 0, size - 1, size - 1), fill=avatar_bg)
         letter = (fallback_letter or "?")[:1].upper()
         font = _load_font(int(size * 0.5), bold=True)
         box = draw.textbbox((0, 0), letter, font=font)
@@ -201,7 +337,7 @@ def _circle_avatar(data: bytes | None, size: int, fallback_letter: str):
             ((size - (box[2] - box[0])) / 2 - box[0], (size - (box[3] - box[1])) / 2 - box[1]),
             letter,
             font=font,
-            fill=ACCENT,
+            fill=accent,
         )
 
     # 4 倍超采样蒙版，边缘更顺
@@ -274,14 +410,22 @@ def render_card(
     data: dict,
     avatar_bytes: bytes | None = None,
     font_path: str | None = None,
+    template: str = DEFAULT_TEMPLATE,
 ) -> bytes:
-    """把仓库数据画成 PNG 卡片，返回图片字节。"""
-    img = _gradient((W, H)).convert("RGBA")
+    """把仓库数据画成 PNG 卡片，返回图片字节。template 决定配色风格。"""
+    key = normalize_template(template)
+    palette = TEMPLATES[key]
+    fg = palette["fg"]
+    dim = palette["dim"]
+    faint = palette["faint"]
+    accent = palette["accent"]
+
+    img = _gradient((W, H), palette["bg_top"], palette["bg_bottom"]).convert("RGBA")
     draw = ImageDraw.Draw(img)
 
     # 外框
     draw.rounded_rectangle(
-        (1, 1, W - 2, H - 2), radius=26, outline=BORDER, width=2
+        (1, 1, W - 2, H - 2), radius=26, outline=palette["border"], width=2
     )
 
     full_name = str(data.get("full_name") or "unknown/repo")
@@ -290,7 +434,7 @@ def render_card(
         owner, repo = full_name, ""
 
     # 头像
-    avatar = _circle_avatar(avatar_bytes, AVATAR, owner)
+    avatar = _circle_avatar(avatar_bytes, AVATAR, owner, palette["avatar_bg"], accent)
     img.alpha_composite(avatar, (PAD, PAD))
 
     title_font = _load_font(42, bold=True, custom=font_path)
@@ -304,9 +448,9 @@ def render_card(
     owner_text = _safe_text(owner, owner_font)
     repo_text = _safe_text(repo, title_font)
 
-    draw.text((text_x, PAD + 4), owner_text + " / ", font=owner_font, fill=DIM)
+    draw.text((text_x, PAD + 4), owner_text + " / ", font=owner_font, fill=dim)
     offset = _text_w(draw, owner_text + " / ", owner_font)
-    draw.text((text_x + offset, PAD), repo_text, font=title_font, fill=FG)
+    draw.text((text_x + offset, PAD), repo_text, font=title_font, fill=fg)
 
     # 归档标记
     if data.get("archived"):
@@ -316,9 +460,9 @@ def render_card(
         bx = W - PAD - bw
         draw.rounded_rectangle(
             (bx, PAD + 8, bx + bw, PAD + 34), radius=13,
-            fill=(60, 30, 30), outline=(120, 60, 60), width=1,
+            fill=palette["archived_bg"], outline=palette["archived_border"], width=1,
         )
-        draw.text((bx + 12, PAD + 12), label, font=badge_font, fill=(255, 160, 160))
+        draw.text((bx + 12, PAD + 12), label, font=badge_font, fill=palette["archived_fg"])
 
     # 描述
     desc = data.get("description") or "No description provided."
@@ -326,7 +470,7 @@ def render_card(
     lines = _wrap(draw, desc, desc_font, W - text_x - PAD, 3)
     y = PAD + 60
     for line in lines:
-        draw.text((text_x, y), line, font=desc_font, fill=DIM)
+        draw.text((text_x, y), line, font=desc_font, fill=dim)
         y += 29
 
     # 三个大数字
@@ -337,38 +481,42 @@ def render_card(
     ]
     sx = PAD
     for label, value in stats:
-        draw.text((sx, 216), label, font=label_font, fill=FAINT)
-        draw.text((sx, 236), value, font=value_font, fill=FG)
+        draw.text((sx, 216), label, font=label_font, fill=faint)
+        draw.text((sx, 236), value, font=value_font, fill=fg)
         sx += 260
 
     # 分隔线
-    draw.line((PAD, 310, W - PAD, 310), fill=DIVIDER, width=2)
+    draw.line((PAD, 310, W - PAD, 310), fill=palette["divider"], width=2)
 
     # 底行：语言 / 许可 / 最近更新
     bottom_y = 334
     col2, col3 = PAD + 300, PAD + 600
 
-    draw.text((PAD, bottom_y), "LANGUAGE", font=label_font, fill=FAINT)
+    draw.text((PAD, bottom_y), "LANGUAGE", font=label_font, fill=faint)
     lang = data.get("language")
     if lang:
         color = _hex(LANG_COLORS.get(str(lang).lower(), "#8b949e"))
-        draw.ellipse((PAD, bottom_y + 27, PAD + 14, bottom_y + 41), fill=color)
+        outline = palette.get("dot_outline")
+        if outline:
+            draw.ellipse((PAD, bottom_y + 27, PAD + 14, bottom_y + 41), fill=color, outline=outline, width=1)
+        else:
+            draw.ellipse((PAD, bottom_y + 27, PAD + 14, bottom_y + 41), fill=color)
         draw.text(
             (PAD + 22, bottom_y + 20), _safe_text(str(lang), small_font),
-            font=small_font, fill=FG,
+            font=small_font, fill=fg,
         )
     else:
-        draw.text((PAD, bottom_y + 20), "—", font=small_font, fill=FAINT)
+        draw.text((PAD, bottom_y + 20), "—", font=small_font, fill=faint)
 
-    draw.text((col2, bottom_y), "LICENSE", font=label_font, fill=FAINT)
-    draw.text((col2, bottom_y + 20), _license_name(data), font=small_font, fill=FG)
+    draw.text((col2, bottom_y), "LICENSE", font=label_font, fill=faint)
+    draw.text((col2, bottom_y + 20), _license_name(data), font=small_font, fill=fg)
 
-    draw.text((col3, bottom_y), "UPDATED", font=label_font, fill=FAINT)
+    draw.text((col3, bottom_y), "UPDATED", font=label_font, fill=faint)
     draw.text(
         (col3, bottom_y + 20),
         _ago(data.get("pushed_at") or data.get("updated_at")),
         font=small_font,
-        fill=FG,
+        fill=fg,
     )
 
     out = io.BytesIO()

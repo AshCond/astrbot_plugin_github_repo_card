@@ -47,17 +47,21 @@ extract_repos = _repo_parse.extract_repos
 parse_repo = _repo_parse.parse_repo
 strip_command = _repo_parse.strip_command
 render_card = _card_render.render_card
+normalize_template = _card_render.normalize_template
+extract_template_arg = _card_render.extract_template_arg
 
-__version__ = "0.1.2"
+__version__ = "0.2.0"
 
 API_TMPL = "https://api.github.com/repos/{owner}/{repo}"
 USER_AGENT = f"astrbot-plugin-github-repo-card/{__version__}"
 
 USAGE = (
-    "用法：/kantu owner/repo\n"
+    "用法：/kantu owner/repo [模板]\n"
     "例如：/kantu koishijs/koishi\n"
+    "换模板：/kantu koishijs/koishi 浅色（或 --style light）\n"
+    "模板：深色经典 / 浅色清爽 / 海洋蓝 / 樱花粉 / 终端绿\n"
     "也可以直接贴链接：/kantu https://github.com/koishijs/koishi\n"
-    "（聊天里直接贴 GitHub 仓库链接，也会自动出卡片）"
+    "（聊天里直接贴 GitHub 仓库链接，也会按配置的模板自动出卡片）"
 )
 
 
@@ -71,6 +75,7 @@ class GitHubKantuPlugin(Star):
         self.font_path = str(cfg.get("font_path") or "").strip() or None
         self.insecure_tls = bool(cfg.get("insecure_tls", False))
         self.show_avatar = bool(cfg.get("show_avatar", True))
+        self.template = normalize_template(cfg.get("card_template"), "dark")
 
         self.auto_link = bool(cfg.get("auto_link_enabled", True))
         self.suppress_llm = bool(cfg.get("suppress_llm_on_card", False))
@@ -95,6 +100,7 @@ class GitHubKantuPlugin(Star):
         logger.info(
             f"[github-repo-card] v{__version__} 已加载"
             f"（自动识别链接：{'开' if self.auto_link else '关'}"
+            f" / 模板 {self.template}"
             f" / 缓存 {self.cache_ttl}s / 冷却 {self.cooldown}s"
             f"{' / 已配置 token' if self.token else ' / 未配置 token'}）"
         )
@@ -179,9 +185,12 @@ class GitHubKantuPlugin(Star):
             logger.debug(f"[github-repo-card] 头像拉取失败：{exc}")
         return None
 
-    async def _build_card(self, owner: str, repo: str) -> tuple[str, bytes | None]:
+    async def _build_card(
+        self, owner: str, repo: str, template: str | None = None
+    ) -> tuple[str, bytes | None]:
         """拿一张卡片（优先用缓存）。返回 (状态, PNG)。"""
-        key = cache_key(owner, repo)
+        style = normalize_template(template or self.template, "dark")
+        key = f"{cache_key(owner, repo)}|{style}"
         cached = self._cache.get(key)
         if cached and cached[0] > time.time():
             return "ok", cached[1]
@@ -193,7 +202,7 @@ class GitHubKantuPlugin(Star):
         avatar = await self._fetch_avatar(
             ((data.get("owner") or {}).get("avatar_url") or "")
         )
-        png = await asyncio.to_thread(render_card, data, avatar, self.font_path)
+        png = await asyncio.to_thread(render_card, data, avatar, self.font_path, style)
 
         if self.cache_ttl > 0:
             self._cache[key] = (time.time() + self.cache_ttl, png)
@@ -204,8 +213,9 @@ class GitHubKantuPlugin(Star):
 
     @filter.command("kantu", alias={"repo", "看图", "仓库"})
     async def kantu(self, event: AstrMessageEvent):
-        """查看 GitHub 仓库卡片。用法：/kantu owner/repo"""
+        """查看 GitHub 仓库卡片。用法：/kantu owner/repo [模板]"""
         arg = strip_command(self._message_text(event))
+        arg, style = extract_template_arg(arg)
         if not arg:
             yield event.plain_result(USAGE)
             return
@@ -225,7 +235,7 @@ class GitHubKantuPlugin(Star):
             return
 
         try:
-            state, png = await self._build_card(owner, repo)
+            state, png = await self._build_card(owner, repo, style)
         except asyncio.TimeoutError:
             logger.warning(f"[github-repo-card] 请求超时：{owner}/{repo}")
             yield event.plain_result("请求 GitHub 超时了，等会儿再试")
@@ -300,7 +310,7 @@ class GitHubKantuPlugin(Star):
         for owner, repo in repos:
             started = time.monotonic()
             try:
-                state, png = await self._build_card(owner, repo)
+                state, png = await self._build_card(owner, repo, self.template)
             except asyncio.TimeoutError:
                 logger.warning(f"[github-repo-card] 自动卡片超时：{owner}/{repo}")
                 continue

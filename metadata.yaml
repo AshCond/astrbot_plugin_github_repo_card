@@ -1,9 +1,12 @@
 name: astrbot_plugin_github_repo_card
 display_name: GitHub仓库卡片
 desc: |
-  GitHub仓库卡片：贴一个 GitHub 仓库链接，就自动画出一张数据卡片——星标、分叉、未关闭议题、主要语言、开源许可、最近更新，一眼看完。也可以发 /kantu 手动查。
-help: 直接把 GitHub 仓库链接发进聊天即可自动出卡片；想手动查就发「/kantu owner/repo」，例如「/kantu koishijs/koishi」。别名：/repo、/看图、/仓库。可在插件配置里关闭自动识别、限制单条消息出图数量、填 GitHub token 提高接口额度或用 proxy 走代理。
-version: 0.1.2
+  GitHub仓库卡片：聊天里出现 GitHub 仓库链接，不用点开网页，机器人直接把仓库画成一张数据卡片——星标、分叉、未关闭议题、主要语言、开源许可、最近更新一眼看完。内置 5 套卡片模板（深色经典 / 浅色清爽 / 海洋蓝 / 樱花粉 / 终端绿），配置里随时切换，也能用 /kantu 命令临时换风格；数据实时来自 GitHub，纯本地绘制，不依赖浏览器或渲染服务。也可以发 /kantu owner/repo 手动查。
+help: |
+  直接把 GitHub 仓库链接发进聊天即可自动出卡片；想手动查就发「/kantu owner/repo」，例如「/kantu koishijs/koishi」。别名：/repo、/看图、/仓库。
+  卡片模板默认在插件配置的「卡片模板」里选择，也可以在命令后临时指定：/kantu koishijs/koishi 浅色（支持 深色经典 / 浅色清爽 / 海洋蓝 / 樱花粉 / 终端绿，或英文 dark / light / ocean / sakura / terminal）。
+  可在插件配置里关闭自动识别、限制单条消息出图数量、填 GitHub token 提高接口额度或用 proxy 走代理。
+version: 0.2.0
 author: 娜莉灵
 repo: https://github.com/AshCond/astrbot_plugin_github_repo_card
 tags:

@@ -1,4 +1,32 @@
 {
+  "card_template": {
+    "description": "卡片模板",
+    "hint": "选择卡片配色风格：深色经典（默认）/ 浅色清爽 / 海洋蓝 / 樱花粉 / 终端绿。也可以在 /kantu 命令后临时指定，例如 /kantu koishijs/koishi 浅色。",
+    "type": "string",
+    "default": "dark",
+    "options": [
+      "dark",
+      "light",
+      "ocean",
+      "sakura",
+      "terminal"
+    ],
+    "labels": [
+      "深色经典",
+      "浅色清爽",
+      "海洋蓝",
+      "樱花粉",
+      "终端绿"
+    ],
+    "subtitles": [
+      "默认 GitHub 深色风格",
+      "白底浅色，白天看着清爽",
+      "深海蓝渐变，科技感",
+      "粉色柔和风格",
+      "黑底荧光绿，极客风"
+    ],
+    "obvious_hint": true
+  },
   "github_token": {
     "description": "GitHub Token（可选）",
     "hint": "填了就用你的身份访问 GitHub 接口，每小时额度从 60 次提高到 5000 次。只需要公开仓库读取权限，随便建一个 classic token 不勾任何权限即可。留空表示匿名访问。",
