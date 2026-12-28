@@ -1,27 +1,33 @@
 """把仓库数据画成一张卡片。只用 Pillow，不依赖 AstrBot，可以单独跑测试。
 
-对外入口：render_card(data, avatar_bytes=None, font_path=None, template="dark") -> bytes(PNG)
+对外入口：render_card(data, avatar_bytes=None, font_path=None, template="dark",
+                       license_text=None) -> bytes(PNG)
 """
 
 from __future__ import annotations
 
 import io
+import math
 import re
 from datetime import datetime, timezone
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont
 
-W, H = 960, 440
+W = 960
 PAD = 40
-AVATAR = 96
+AVATAR = 84
+CARD_RADIUS = 28
+TILE_H = 92
+CHIP_H = 36
+MIN_H = 400
 
-# 内置卡片模板：同一套布局，不同配色。默认 dark 保持旧版观感不变。
+# 内置卡片模板：同一套布局，不同配色。
 TEMPLATES: dict[str, dict[str, Any]] = {
     "dark": {
         "name": "深色经典",
         "bg_top": (13, 17, 23),
-        "bg_bottom": (28, 33, 40),
+        "bg_bottom": (24, 29, 36),
         "border": (48, 54, 61),
         "fg": (230, 237, 243),
         "dim": (139, 148, 158),
@@ -29,6 +35,8 @@ TEMPLATES: dict[str, dict[str, Any]] = {
         "accent": (88, 166, 255),
         "divider": (33, 38, 45),
         "avatar_bg": (33, 38, 45),
+        "tile": (22, 27, 34),
+        "tile_border": (38, 44, 52),
         "archived_bg": (60, 30, 30),
         "archived_border": (120, 60, 60),
         "archived_fg": (255, 160, 160),
@@ -44,6 +52,8 @@ TEMPLATES: dict[str, dict[str, Any]] = {
         "accent": (9, 105, 218),
         "divider": (208, 215, 222),
         "avatar_bg": (234, 238, 242),
+        "tile": (241, 244, 247),
+        "tile_border": (222, 228, 234),
         "archived_bg": (255, 235, 233),
         "archived_border": (207, 34, 46),
         "archived_fg": (207, 34, 46),
@@ -60,6 +70,8 @@ TEMPLATES: dict[str, dict[str, Any]] = {
         "accent": (56, 189, 248),
         "divider": (28, 76, 102),
         "avatar_bg": (20, 66, 94),
+        "tile": (14, 52, 74),
+        "tile_border": (28, 76, 102),
         "archived_bg": (80, 32, 32),
         "archived_border": (170, 74, 74),
         "archived_fg": (255, 180, 180),
@@ -75,6 +87,8 @@ TEMPLATES: dict[str, dict[str, Any]] = {
         "accent": (219, 70, 120),
         "divider": (238, 200, 212),
         "avatar_bg": (250, 220, 230),
+        "tile": (255, 238, 243),
+        "tile_border": (240, 190, 205),
         "archived_bg": (255, 228, 228),
         "archived_border": (214, 92, 92),
         "archived_fg": (190, 60, 60),
@@ -91,6 +105,8 @@ TEMPLATES: dict[str, dict[str, Any]] = {
         "accent": (57, 255, 136),
         "divider": (26, 62, 38),
         "avatar_bg": (16, 48, 28),
+        "tile": (12, 32, 18),
+        "tile_border": (26, 62, 38),
         "archived_bg": (70, 30, 30),
         "archived_border": (150, 70, 70),
         "archived_fg": (255, 150, 150),
@@ -146,6 +162,7 @@ LANG_COLORS = {
 }
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_\-'\\.\+#/&:]+|\s+|[^\sA-Za-z0-9]")
+_TRAILING_PUNCT = ".,;:!?。，；：！？、…"
 
 _font_cache: dict[tuple[str, int], Any] = {}
 
@@ -241,6 +258,34 @@ def _safe_text(text: str, font) -> str:
 def _text_w(draw, text: str, font) -> int:
     box = draw.textbbox((0, 0), text, font=font)
     return box[2] - box[0]
+
+
+def _text_h(draw, text: str, font) -> int:
+    box = draw.textbbox((0, 0), text, font=font)
+    return box[3] - box[1]
+
+
+def _ellipsize(draw, text: str, font, max_w: int, ellipsis: str = "…") -> str:
+    """把单行文本截断到指定宽度内，末尾加省略号。"""
+    if _text_w(draw, text, font) <= max_w:
+        return text
+    if _text_w(draw, ellipsis, font) > max_w:
+        return ellipsis
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _text_w(draw, text[:mid].rstrip() + ellipsis, font) <= max_w:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo].rstrip() + ellipsis
+
+
+def _draw_text_vcenter(draw, x: float, cy: float, text: str, font, fill) -> None:
+    """以 cy 为垂直中心画一行文字，避免不同字体 anchor 行为不一致。"""
+    box = draw.textbbox((0, 0), text, font=font)
+    h = box[3] - box[1]
+    draw.text((x, cy - h / 2 - box[1]), text, font=font, fill=fill)
 
 
 def _wrap(draw, text: str, font, max_w: int, max_lines: int) -> list[str]:
@@ -372,7 +417,7 @@ def _parse_iso(value: str | None) -> datetime | None:
         return None
 
 
-def _ago(value: str | None) -> str:
+def _ago(value: str | None, cjk: bool = True) -> str:
     dt = _parse_iso(value)
     if not dt:
         return "—"
@@ -381,29 +426,189 @@ def _ago(value: str | None) -> str:
     delta = datetime.now(timezone.utc) - dt
     secs = int(delta.total_seconds())
     if secs < 0:
-        return "just now"
+        return "刚刚" if cjk else "just now"
     if secs < 60:
-        return f"{secs}s ago"
+        return "刚刚" if cjk else f"{secs}s ago"
     if secs < 3600:
-        return f"{secs // 60}m ago"
+        return f"{secs // 60} 分钟前" if cjk else f"{secs // 60}m ago"
     if secs < 86400:
-        return f"{secs // 3600}h ago"
+        return f"{secs // 3600} 小时前" if cjk else f"{secs // 3600}h ago"
     days = secs // 86400
     if days < 30:
-        return f"{days}d ago"
+        return f"{days} 天前" if cjk else f"{days}d ago"
     if days < 365:
-        return f"{days // 30}mo ago"
-    return f"{days // 365}y ago"
+        return f"{days // 30} 个月前" if cjk else f"{days // 30}mo ago"
+    return f"{days // 365} 年前" if cjk else f"{days // 365}y ago"
+
+
+# ---------------- 许可证识别 ----------------
+
+_SPDX_RE = re.compile(
+    r"SPDX-License-Identifier:\s*([A-Za-z0-9.+\-]+(?:\s+WITH\s+[A-Za-z0-9.+\-]+)?)",
+    re.IGNORECASE,
+)
+
+_LICENSE_RULES: list[tuple[str, Any]] = [
+    ("AGPL-3.0", lambda t: "gnu affero general public license" in t and ("version 3" in t or "v3" in t)),
+    ("LGPL-3.0", lambda t: "gnu lesser general public license" in t and "version 3" in t),
+    ("LGPL-2.1", lambda t: "gnu lesser general public license" in t and "version 2.1" in t),
+    ("GPL-3.0", lambda t: "gnu general public license" in t and "version 3" in t and "gnu affero" not in t),
+    ("GPL-2.0", lambda t: "gnu general public license" in t and "version 2" in t and "gnu affero" not in t),
+    ("Apache-2.0 (modified)", lambda t: "modified version of the apache license" in t),
+    ("Apache-2.0", lambda t: ("apache license" in t and ("version 2.0" in t or "2.0" in t[:1200])) or "apache-2.0" in t),
+    ("MPL-2.0", lambda t: "mozilla public license" in t and "2.0" in t),
+    ("MIT", lambda t: (
+        ("permission is hereby granted, free of charge, to any person obtaining a copy" in t
+         and "the above copyright notice and this permission notice shall be included" in t)
+        or "mit license" in t
+    )),
+    ("BSD-3-Clause", lambda t: "redistribution and use in source and binary forms" in t and (
+        "neither the name of" in t or "may be used to endorse or promote products" in t
+    )),
+    ("BSD-2-Clause", lambda t: "redistribution and use in source and binary forms" in t),
+    ("ISC", lambda t: "permission to use, copy, modify, and/or distribute this software for any purpose with or without fee" in t),
+    ("Unlicense", lambda t: "this is free and unencumbered software released into the public domain" in t),
+    ("CC0-1.0", lambda t: "cc0 1.0 universal" in t or "creative commons legal code cc0" in t),
+    ("CC-BY-SA-4.0", lambda t: "attribution-sharealike 4.0" in t),
+    ("CC-BY-NC-4.0", lambda t: "attribution-noncommercial 4.0" in t),
+    ("CC-BY-4.0", lambda t: "attribution 4.0 international" in t or "creative commons attribution 4.0" in t),
+    ("WTFPL", lambda t: "do what the fuck you want to public license" in t),
+    ("Zlib", lambda t: "this software is provided 'as-is'" in t and "altered source versions must be plainly marked" in t),
+    ("BSL-1.0", lambda t: "boost software license" in t),
+    ("Artistic-2.0", lambda t: "artistic license 2.0" in t),
+    ("EPL-2.0", lambda t: "eclipse public license" in t and "2.0" in t),
+    ("EUPL-1.2", lambda t: "european union public licence" in t or "european union public license" in t),
+    ("OSL-3.0", lambda t: "open software license" in t and "3.0" in t),
+    ("Python-2.0", lambda t: "python software foundation license" in t),
+]
+
+
+def detect_license(text: str | None) -> str | None:
+    """从 LICENSE 文件文本里识别常见开源协议，认不出返回 None。"""
+    if not text:
+        return None
+    # 先看文件开头有没有标准 SPDX 标识行（如 GPL-2.0 WITH Linux-syscall-note）
+    head_raw = text[:4000]
+    matched = _SPDX_RE.search(head_raw)
+    if matched:
+        expr = re.sub(r"\s+", " ", matched.group(1).strip())
+        parts = re.split(r"\s+(?i:WITH)\s+", expr, maxsplit=1)
+        return parts[0] + (f" WITH {parts[1]}" if len(parts) > 1 else "")
+
+    # 只看开头一段，避免把第三方声明里的协议误当成主协议
+    norm = re.sub(r"\s+", " ", text[:8000].lower())
+    for name, check in _LICENSE_RULES:
+        try:
+            if check(norm):
+                return name
+        except Exception:
+            continue
+    return None
+
+
+def license_display(data: dict, license_text: str | None = None, cjk: bool = True) -> str:
+    """卡片上显示的许可证名称：优先 SPDX，其次从 LICENSE 文本识别，最后给兜底文案。"""
+    lic = data.get("license")
+    spdx = ""
+    name = ""
+    if isinstance(lic, dict):
+        spdx = str(lic.get("spdx_id") or "").strip()
+        name = str(lic.get("name") or "").strip()
+    if spdx and spdx.upper() != "NOASSERTION":
+        return spdx
+    if license_text:
+        detected = detect_license(license_text)
+        if detected:
+            return detected
+    if name and name.lower() not in ("other", "noassertion"):
+        return name
+    if license_text == "":
+        return "无许可证" if cjk else "No license"
+    if isinstance(lic, dict) and lic:
+        return "自定义许可" if cjk else "Custom"
+    return "无许可证" if cjk else "No license"
 
 
 def _license_name(data: dict) -> str:
-    lic = data.get("license") or {}
-    if not isinstance(lic, dict):
-        return "—"
-    name = lic.get("spdx_id") or lic.get("key") or ""
-    if not name or name == "NOASSERTION":
-        return "—"
-    return str(name)
+    """旧接口保留：只看仓库数据里的 license 字段。"""
+    return license_display(data)
+
+
+# ---------------- 图标 ----------------
+
+def _draw_icon(draw, kind: str, cx: float, cy: float, size: float, color) -> None:
+    r = size / 2
+    lw = max(2, int(round(size * 0.13)))
+    if kind == "star":
+        pts = []
+        for i in range(10):
+            ang = -math.pi / 2 + i * math.pi / 5
+            rad = r if i % 2 == 0 else r * 0.45
+            pts.append((cx + rad * math.cos(ang), cy + rad * math.sin(ang)))
+        draw.polygon(pts, fill=color)
+    elif kind == "fork":
+        rr = size * 0.19
+        top = cy - r * 0.55
+        bot = cy + r * 0.55
+        left = cx - r * 0.62
+        right = cx + r * 0.62
+        draw.ellipse((left - rr, top - rr, left + rr, top + rr), fill=color)
+        draw.ellipse((right - rr, top - rr, right + rr, top + rr), fill=color)
+        draw.ellipse((cx - rr, bot - rr, cx + rr, bot + rr), fill=color)
+        draw.line((cx, bot - rr, cx, cy), fill=color, width=lw)
+        draw.line((cx, cy, left, top + rr), fill=color, width=lw)
+        draw.line((cx, cy, right, top + rr), fill=color, width=lw)
+    elif kind == "issue":
+        draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=color, width=lw)
+        dr = r * 0.32
+        draw.ellipse((cx - dr, cy - dr, cx + dr, cy + dr), fill=color)
+    elif kind == "eye":
+        draw.ellipse((cx - r, cy - r * 0.62, cx + r, cy + r * 0.62), outline=color, width=lw)
+        dr = r * 0.34
+        draw.ellipse((cx - dr, cy - dr, cx + dr, cy + dr), fill=color)
+    elif kind == "clock":
+        draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=color, width=lw)
+        draw.line((cx, cy, cx, cy - r * 0.55), fill=color, width=lw)
+        draw.line((cx, cy, cx + r * 0.42, cy + r * 0.2), fill=color, width=lw)
+    elif kind == "doc":
+        x0, y0, x1, y1 = cx - r * 0.72, cy - r, cx + r * 0.72, cy + r
+        draw.rounded_rectangle((x0, y0, x1, y1), radius=size * 0.12, outline=color, width=lw)
+        for frac in (0.32, 0.56, 0.8):
+            yy = y0 + (y1 - y0) * frac
+            draw.line((x0 + size * 0.22, yy, x1 - size * 0.22, yy), fill=color, width=lw)
+
+
+def _fit_title(
+    draw,
+    owner: str,
+    repo: str,
+    custom: str | None,
+    max_w: int,
+) -> tuple[str, Any, str, str, Any]:
+    """让 owner / repo 标题在可用宽度内：先缩 repo 字号，再省略。"""
+    owner_font = _load_font(24, custom=custom)
+    sep = " / "
+    repo_size = 34
+    while repo_size >= 22:
+        repo_font = _load_font(repo_size, bold=True, custom=custom)
+        total = (
+            _text_w(draw, owner, owner_font)
+            + _text_w(draw, sep, owner_font)
+            + _text_w(draw, repo, repo_font)
+        )
+        if total <= max_w:
+            return owner, owner_font, sep, repo, repo_font
+        repo_size -= 2
+
+    repo_font = _load_font(22, bold=True, custom=custom)
+    owner_w = _text_w(draw, owner, owner_font)
+    sep_w = _text_w(draw, sep, owner_font)
+    if owner_w + sep_w + 60 > max_w:
+        owner = _ellipsize(draw, owner, owner_font, max(40, int(max_w * 0.35)))
+        owner_w = _text_w(draw, owner, owner_font)
+    avail = max(20, max_w - owner_w - sep_w)
+    repo = _ellipsize(draw, repo, repo_font, avail)
+    return owner, owner_font, sep, repo, repo_font
 
 
 def render_card(
@@ -411,6 +616,7 @@ def render_card(
     avatar_bytes: bytes | None = None,
     font_path: str | None = None,
     template: str = DEFAULT_TEMPLATE,
+    license_text: str | None = None,
 ) -> bytes:
     """把仓库数据画成 PNG 卡片，返回图片字节。template 决定配色风格。"""
     key = normalize_template(template)
@@ -419,106 +625,194 @@ def render_card(
     dim = palette["dim"]
     faint = palette["faint"]
     accent = palette["accent"]
+    tile = palette["tile"]
+    tile_border = palette["tile_border"]
 
-    img = _gradient((W, H), palette["bg_top"], palette["bg_bottom"]).convert("RGBA")
-    draw = ImageDraw.Draw(img)
+    probe = Image.new("RGB", (1, 1))
+    mdraw = ImageDraw.Draw(probe)
 
-    # 外框
-    draw.rounded_rectangle(
-        (1, 1, W - 2, H - 2), radius=26, outline=palette["border"], width=2
-    )
+    label_font = _load_font(14, custom=font_path)
+    cjk = _has_glyph(label_font, "星") and _has_glyph(label_font, "更")
+    desc_font = _load_font(20, custom=font_path)
+    small_font = _load_font(16, custom=font_path)
+    value_font = _load_font(30, bold=True, custom=font_path)
+    topic_font = _load_font(14, custom=font_path)
+    badge_font = _load_font(14, bold=True, custom=font_path)
 
     full_name = str(data.get("full_name") or "unknown/repo")
     owner, _, repo = full_name.partition("/")
     if not repo:
         owner, repo = full_name, ""
+    owner = _safe_text(owner, _load_font(24, custom=font_path))
+    repo = _safe_text(repo, _load_font(34, bold=True, custom=font_path))
+
+    # ---- 先算高度 ----
+    text_x = PAD + AVATAR + 22
+    archived = bool(data.get("archived"))
+    # 已归档标记占右上角，标题要给徽章让位
+    max_title_w = W - text_x - PAD - (100 if archived else 0)
+    title = _fit_title(mdraw, owner, repo, font_path, max_title_w)
+
+    desc = str(data.get("description") or "").strip().replace("\n", " ")
+    if not desc:
+        desc = "暂无简介" if cjk else "No description provided."
+    desc = _safe_text(desc, desc_font)
+    if not desc:
+        desc = "暂无简介" if cjk else "No description provided."
+    desc_lines = _wrap(mdraw, desc, desc_font, W - 2 * PAD, 2)
+
+    desc_y = PAD + AVATAR + 18
+    y = desc_y + len(desc_lines) * 28
+
+    topics = [str(t).strip() for t in (data.get("topics") or []) if str(t).strip()]
+    topic_chips: list[tuple[int, str, int]] = []
+    if topics:
+        y += 14
+        x = PAD
+        right = W - PAD
+        for topic in topics:
+            if len(topic_chips) >= 5:
+                break
+            text = _safe_text("#" + topic, topic_font)
+            tw = _text_w(mdraw, text, topic_font)
+            cw = tw + 24
+            if x + cw > right:
+                if not topic_chips:
+                    text = _ellipsize(mdraw, text, topic_font, right - PAD - 24)
+                    cw = right - PAD
+                else:
+                    break
+            topic_chips.append((x, text, cw))
+            x += cw + 8
+        if topic_chips:
+            y += 30
+
+    stats_y = y + 24
+    y = stats_y + TILE_H
+    footer_y = y + 22
+    y = footer_y + CHIP_H
+    H = max(MIN_H, y + PAD)
+
+    img = _gradient((W, H), palette["bg_top"], palette["bg_bottom"]).convert("RGB")
+    draw = ImageDraw.Draw(img)
+
+    # 外框
+    draw.rounded_rectangle(
+        (1, 1, W - 2, H - 2), radius=CARD_RADIUS - 1, outline=palette["border"], width=2
+    )
 
     # 头像
     avatar = _circle_avatar(avatar_bytes, AVATAR, owner, palette["avatar_bg"], accent)
-    img.alpha_composite(avatar, (PAD, PAD))
+    img.paste(avatar, (PAD, PAD), avatar)
 
-    title_font = _load_font(42, bold=True, custom=font_path)
-    owner_font = _load_font(42, custom=font_path)
-    desc_font = _load_font(21, custom=font_path)
-    label_font = _load_font(15, custom=font_path)
-    value_font = _load_font(36, bold=True, custom=font_path)
-    small_font = _load_font(18, custom=font_path)
-
-    text_x = PAD + AVATAR + 20
-    owner_text = _safe_text(owner, owner_font)
-    repo_text = _safe_text(repo, title_font)
-
-    draw.text((text_x, PAD + 4), owner_text + " / ", font=owner_font, fill=dim)
-    offset = _text_w(draw, owner_text + " / ", owner_font)
-    draw.text((text_x + offset, PAD), repo_text, font=title_font, fill=fg)
+    # 标题：owner / repo
+    owner_text, owner_font, sep, repo_text, repo_font = title
+    center_y = PAD + AVATAR / 2
+    _draw_text_vcenter(draw, text_x, center_y - 1, owner_text, owner_font, dim)
+    offset = _text_w(draw, owner_text, owner_font)
+    _draw_text_vcenter(draw, text_x + offset, center_y - 1, sep, owner_font, dim)
+    offset += _text_w(draw, sep, owner_font)
+    _draw_text_vcenter(draw, text_x + offset, center_y, repo_text, repo_font, fg)
 
     # 归档标记
-    if data.get("archived"):
-        badge_font = _load_font(15, bold=True, custom=font_path)
-        label = "ARCHIVED"
+    if archived:
+        label = "已归档" if cjk else "ARCHIVED"
         bw = _text_w(draw, label, badge_font) + 24
         bx = W - PAD - bw
+        by = PAD + 2
         draw.rounded_rectangle(
-            (bx, PAD + 8, bx + bw, PAD + 34), radius=13,
+            (bx, by, bx + bw, by + 28), radius=14,
             fill=palette["archived_bg"], outline=palette["archived_border"], width=1,
         )
-        draw.text((bx + 12, PAD + 12), label, font=badge_font, fill=palette["archived_fg"])
+        _draw_text_vcenter(draw, bx + 12, by + 14, label, badge_font, palette["archived_fg"])
 
     # 描述
-    desc = data.get("description") or "No description provided."
-    desc = _safe_text(str(desc).strip(), desc_font)
-    lines = _wrap(draw, desc, desc_font, W - text_x - PAD, 3)
-    y = PAD + 60
-    for line in lines:
-        draw.text((text_x, y), line, font=desc_font, fill=dim)
-        y += 29
+    for i, line in enumerate(desc_lines):
+        draw.text((PAD, desc_y + i * 28), line, font=desc_font, fill=dim)
 
-    # 三个大数字
+    # 话题
+    if topic_chips:
+        ty = desc_y + len(desc_lines) * 28 + 14
+        for tx, text, cw in topic_chips:
+            draw.rounded_rectangle(
+                (tx, ty, tx + cw, ty + 28), radius=14,
+                fill=tile, outline=tile_border, width=1,
+            )
+            _draw_text_vcenter(draw, tx + 12, ty + 14, text, topic_font, accent)
+
+    # 四个统计块
+    gap = 14
+    tile_w = (W - 2 * PAD - gap * 3) / 4
     stats = [
-        ("STARS", _human_count(data.get("stargazers_count"))),
-        ("FORKS", _human_count(data.get("forks_count"))),
-        ("ISSUES", _human_count(data.get("open_issues_count"))),
+        ("star", "星标" if cjk else "STARS", _human_count(data.get("stargazers_count"))),
+        ("fork", "分叉" if cjk else "FORKS", _human_count(data.get("forks_count"))),
+        ("issue", "议题" if cjk else "ISSUES", _human_count(data.get("open_issues_count"))),
+        (
+            "eye",
+            "关注" if cjk else "WATCHERS",
+            _human_count(data.get("subscribers_count", data.get("watchers_count"))),
+        ),
     ]
-    sx = PAD
-    for label, value in stats:
-        draw.text((sx, 216), label, font=label_font, fill=faint)
-        draw.text((sx, 236), value, font=value_font, fill=fg)
-        sx += 260
-
-    # 分隔线
-    draw.line((PAD, 310, W - PAD, 310), fill=palette["divider"], width=2)
-
-    # 底行：语言 / 许可 / 最近更新
-    bottom_y = 334
-    col2, col3 = PAD + 300, PAD + 600
-
-    draw.text((PAD, bottom_y), "LANGUAGE", font=label_font, fill=faint)
-    lang = data.get("language")
-    if lang:
-        color = _hex(LANG_COLORS.get(str(lang).lower(), "#8b949e"))
-        outline = palette.get("dot_outline")
-        if outline:
-            draw.ellipse((PAD, bottom_y + 27, PAD + 14, bottom_y + 41), fill=color, outline=outline, width=1)
-        else:
-            draw.ellipse((PAD, bottom_y + 27, PAD + 14, bottom_y + 41), fill=color)
-        draw.text(
-            (PAD + 22, bottom_y + 20), _safe_text(str(lang), small_font),
-            font=small_font, fill=fg,
+    for i, (icon, label, value) in enumerate(stats):
+        tx = PAD + i * (tile_w + gap)
+        draw.rounded_rectangle(
+            (tx, stats_y, tx + tile_w, stats_y + TILE_H), radius=16,
+            fill=tile, outline=tile_border, width=1,
         )
-    else:
-        draw.text((PAD, bottom_y + 20), "—", font=small_font, fill=faint)
+        _draw_icon(draw, icon, tx + 27, stats_y + 25, 18, accent)
+        _draw_text_vcenter(draw, tx + 44, stats_y + 25, label, label_font, dim)
+        draw.text((tx + 18, stats_y + 46), value, font=value_font, fill=fg)
 
-    draw.text((col2, bottom_y), "LICENSE", font=label_font, fill=faint)
-    draw.text((col2, bottom_y + 20), _license_name(data), font=small_font, fill=fg)
+    # 底部信息胶囊：语言 / 许可 / 更新时间
+    lang = str(data.get("language") or "").strip()
+    lang_color = _hex(LANG_COLORS.get(lang.lower(), "#8b949e")) if lang else faint
+    lic_name = license_display(data, license_text, cjk)
+    lic_name = _safe_text(lic_name, small_font) or ("自定义许可" if cjk else "Custom")
+    updated = _ago(data.get("pushed_at") or data.get("updated_at"), cjk)
+    chips = [
+        ("dot", "语言" if cjk else "LANG", lang or ("未知" if cjk else "Unknown"), lang_color),
+        ("doc", "许可" if cjk else "LICENSE", lic_name, accent),
+        ("clock", "更新" if cjk else "UPDATED", updated, accent),
+    ]
+    cx = PAD
+    right = W - PAD
+    icon_size = 16
+    for icon, label, value, color in chips:
+        label_w = _text_w(mdraw, label, label_font)
+        value_w = _text_w(mdraw, value, small_font)
+        fixed = 14 + icon_size + 8 + label_w + 8 + 14
+        avail_value = right - cx - fixed
+        if avail_value < 20:
+            break
+        if value_w > avail_value:
+            value = _ellipsize(mdraw, value, small_font, avail_value)
+            value_w = _text_w(mdraw, value, small_font)
+        cw = fixed + value_w
+        draw.rounded_rectangle(
+            (cx, footer_y, cx + cw, footer_y + CHIP_H), radius=CHIP_H // 2,
+            fill=tile, outline=tile_border, width=1,
+        )
+        cy = footer_y + CHIP_H / 2
+        if icon == "dot":
+            dot_r = 5
+            draw.ellipse(
+                (cx + 14, cy - dot_r, cx + 14 + dot_r * 2, cy + dot_r),
+                fill=color,
+            )
+        else:
+            _draw_icon(draw, icon, cx + 14 + icon_size / 2, cy, icon_size, color)
+        _draw_text_vcenter(draw, cx + 14 + icon_size + 8, cy, label, label_font, dim)
+        _draw_text_vcenter(
+            draw, cx + 14 + icon_size + 8 + label_w + 8, cy, value, small_font, fg
+        )
+        cx += cw + 10
 
-    draw.text((col3, bottom_y), "UPDATED", font=label_font, fill=faint)
-    draw.text(
-        (col3, bottom_y + 20),
-        _ago(data.get("pushed_at") or data.get("updated_at")),
-        font=small_font,
-        fill=fg,
-    )
+    # 圆角裁切（透明角）
+    mask = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, W - 1, H - 1), radius=CARD_RADIUS, fill=255)
+    out_img = img.convert("RGBA")
+    out_img.putalpha(mask)
 
     out = io.BytesIO()
-    img.convert("RGB").save(out, format="PNG", optimize=True)
+    out_img.save(out, format="PNG", optimize=True)
     return out.getvalue()

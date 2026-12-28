@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib.util
 import os
 import sys
@@ -50,9 +51,10 @@ render_card = _card_render.render_card
 normalize_template = _card_render.normalize_template
 extract_template_arg = _card_render.extract_template_arg
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 API_TMPL = "https://api.github.com/repos/{owner}/{repo}"
+API_LICENSE_TMPL = "https://api.github.com/repos/{owner}/{repo}/license"
 USER_AGENT = f"astrbot-plugin-github-repo-card/{__version__}"
 
 USAGE = (
@@ -61,6 +63,7 @@ USAGE = (
     "换模板：/kantu koishijs/koishi 浅色（或 --style light）\n"
     "模板：深色经典 / 浅色清爽 / 海洋蓝 / 樱花粉 / 终端绿\n"
     "也可以直接贴链接：/kantu https://github.com/koishijs/koishi\n"
+    "（github.com/owner/repo、https://github/owner/repo 也能认）\n"
     "（聊天里直接贴 GitHub 仓库链接，也会按配置的模板自动出卡片）"
 )
 
@@ -163,6 +166,39 @@ class GitHubKantuPlugin(Star):
                 logger.warning(f"[github-repo-card] {owner}/{repo} 返回 {status}")
                 return "error", None
 
+    async def _fetch_license_text(self, owner: str, repo: str) -> str | None:
+        """仓库没有可用的 SPDX 标识时，拉 LICENSE 原文回来自己识别。
+
+        返回文本；仓库没有 LICENSE 文件返回 ""；请求失败返回 None。
+        """
+        url = API_LICENSE_TMPL.format(owner=owner, repo=repo)
+        try:
+            async with aiohttp.ClientSession() as sess:
+                async with sess.get(url, **self._request_kwargs()) as resp:
+                    if resp.status == 200:
+                        payload = await resp.json(content_type=None)
+                        content = payload.get("content") if isinstance(payload, dict) else None
+                        if not content:
+                            return None
+                        raw = base64.b64decode(str(content).replace("\n", "").replace("\r", ""))
+                        return raw.decode("utf-8", errors="replace")[:200_000]
+                    if resp.status == 404:
+                        return ""
+                    logger.debug(
+                        f"[github-repo-card] {owner}/{repo} 拉取 LICENSE 返回 {resp.status}"
+                    )
+        except Exception as exc:
+            logger.debug(f"[github-repo-card] {owner}/{repo} 拉取 LICENSE 失败：{exc}")
+        return None
+
+    @staticmethod
+    def _needs_license_fallback(data: dict) -> bool:
+        lic = data.get("license")
+        if not isinstance(lic, dict) or not lic:
+            return True
+        spdx = str(lic.get("spdx_id") or "").strip()
+        return not spdx or spdx.upper() == "NOASSERTION"
+
     async def _fetch_avatar(self, url: str) -> bytes | None:
         if not url or not self.show_avatar:
             return None
@@ -202,7 +238,12 @@ class GitHubKantuPlugin(Star):
         avatar = await self._fetch_avatar(
             ((data.get("owner") or {}).get("avatar_url") or "")
         )
-        png = await asyncio.to_thread(render_card, data, avatar, self.font_path, style)
+        license_text: str | None = None
+        if self._needs_license_fallback(data):
+            license_text = await self._fetch_license_text(owner, repo)
+        png = await asyncio.to_thread(
+            render_card, data, avatar, self.font_path, style, license_text=license_text
+        )
 
         if self.cache_ttl > 0:
             self._cache[key] = (time.time() + self.cache_ttl, png)
@@ -267,8 +308,8 @@ class GitHubKantuPlugin(Star):
         text = self._message_text(event)
         if not text:
             return
-        # 只有消息里出现 github.com 时才打诊断日志，平时不刷屏
-        hint = "github.com" in text.lower()
+        # 只有消息里出现 github 时才打诊断日志，平时不刷屏
+        hint = "github" in text.lower()
 
         if not self.auto_link:
             if hint:
@@ -290,7 +331,7 @@ class GitHubKantuPlugin(Star):
         if not repos:
             if hint:
                 logger.info(
-                    f"[github-repo-card] 见到 github.com 但没解析出 owner/repo，跳过：{stripped[:80]!r}"
+                    f"[github-repo-card] 见到 github 但没解析出 owner/repo，跳过：{stripped[:80]!r}"
                 )
             return
 

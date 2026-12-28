@@ -11,6 +11,18 @@
 - README 与 metadata.yaml 的功能描述不写版本号（版本徽章、升级说明、更新节奏示例除外）；功能项不超过 20 字。只改与本次变更直接相关的文档段落。
 -->
 
+## 0.3.0
+
+- 自动识别和 `/kantu` 现在兼容不带协议头的 `github.com/owner/repo`、`www.github.com/owner/repo`，以及漏写 `.com` 的 `https://github/owner/repo`、`github/owner/repo`；原因：聊天里真实出现过 `https://github/AshCond/astrbot_plugin_humanoid_life_pro`，旧正则强制要求 `https://github.com/` 导致整条链接被跳过；理由：把域名部分改成 `github(?:\.com)?` 并允许可选协议头和 `www.`，同时保留前后文搜索。
+- 链接解析会去掉仓库名末尾误粘的句号、逗号等标点，`/kantu` 参数里链接前后带文字也能找到仓库；原因：旧正则把 `repo.` 整段当仓库名请求 404，且只取第一个空格前的 token；理由：先按链接搜索，再按 `owner/repo` 裸写法兜底，解析前统一清洗尾部标点。
+- 修复不带协议头的 `www.github.com/owner/repo` 被解析成 owner=`www.github.com`、repo=`owner`；原因：旧逻辑只识别 `github.com/` 前缀；理由：统一交给同一个链接正则处理。
+- 许可证不再只认 GitHub 返回的 `spdx_id`：遇到 `NOASSERTION` 或缺失时，插件会请求 `/repos/{owner}/{repo}/license` 拉取 LICENSE 原文，本地识别 MIT / Apache-2.0 / GPL / AGPL / LGPL / BSD / MPL / ISC / Unlicense / CC 等常见协议，修改过的 Apache 标注为 `Apache-2.0 (modified)`；原因：MIT 正文后附第三方声明的 LICENSE 会被 GitHub 判为 `NOASSERTION`，旧卡片直接显示「—」；理由：先认文件开头的 `SPDX-License-Identifier`，再按协议正文特征匹配，仓库没有 LICENSE 文件时显示「无许可证」，完全认不出时显示「自定义许可」。
+- 重做卡片布局：中文标签、矢量图标、四宫格统计（星标 / 分叉 / 议题 / 关注）、话题标签、底部语言 / 许可 / 更新时间胶囊、圆角透明边；保留 5 套配色模板和原有配置；原因：旧卡片纯英文标签、留白多、底部三列拥挤；理由：用卡片化分区和图标提升可读性，中文字体缺失时自动回退英文。
+- 仓库名自适应：标题先逐级缩小 `repo` 字号，最小 22px 仍放不下时再省略；原因：`AshCond/astrbot_plugin_humanoid_life_pro` 在 42px 下宽 927px，超过 764px 可用宽度被裁掉；理由：先缩字号再截断，尽量保留完整仓库名。
+- 补充测试：覆盖无协议头 / 缺 `.com` / 标点 / 前后文 / Markdown 链接解析，许可证文本识别与兜底文案，长仓库名宽度约束，5 套模板渲染；配置 schema 与版本一致性检查继续保留。
+
+测试：`python -m unittest discover -s tests` RAN 33 / PASS 33 / FAIL 0 / ERR 0；`python -m py_compile main.py card_render.py repo_parse.py` 通过。
+
 ## 0.2.0
 
 - 新增卡片模板配置 `card_template`（默认 `dark`，可选 `dark`/`light`/`ocean`/`sakura`/`terminal`，中文别名同样可用）；原因：原先卡片只有一套固定深色配色，聊天场景下太单一；理由：把配色抽成模板表，默认值保持旧版观感，老配置无需迁移。
